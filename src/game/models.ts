@@ -4,8 +4,8 @@ import {
   DESK_THICKNESS,
   DESK_WIDTH,
   FLOOR_Y,
-  PEN_SPECS,
-  PenType,
+  getTeamColorHex,
+  PenSpec,
   Team,
 } from './types';
 import { TechTextureBundle } from './textures';
@@ -34,10 +34,6 @@ function makeClipGeometry(length: number, width: number, thickness: number): THR
   return geo;
 }
 
-/**
- * Adds visible high-grip matte silicone rubber O-ring damper beads along the pen barrel.
- * Visually communicates where high-friction rubber deceleration contact occurs!
- */
 function addRubberRing(
   group: THREE.Group,
   x: number,
@@ -52,22 +48,69 @@ function addRubberRing(
 }
 
 /**
- * Creates one of 6 intricate composite 3D tech pens lying along LOCAL X axis:
- *   - Tail at -X, writing nib/tip at +X, pocket clip on +Y
+ * Adds custom or preset rubber grip O-rings / full elastomer grip sleeve visually
+ * matched to the exact compound friction collision shapes in physics.ts.
+ */
+function addCustomRubberOverlay(
+  group: THREE.Group,
+  spec: PenSpec,
+  rubberMat: THREE.Material,
+  rubberTrimRingMat: THREE.Material,
+): void {
+  const r = spec.radius;
+  const len = spec.length;
+  if (spec.rubberFullSleeve) {
+    const sleeve = new THREE.Mesh(
+      new THREE.CylinderGeometry(r * 1.09, r * 1.09, len * 0.44, 24),
+      rubberMat,
+    );
+    sleeve.rotation.z = -Math.PI / 2;
+    sleeve.position.x = len * 0.04;
+    group.add(sleeve);
+    for (let i = 0; i < 4; i++) {
+      addRubberRing(group, len * (-0.12 + i * 0.105), r * 1.13, 0.028, rubberTrimRingMat);
+    }
+  } else if (spec.rubberRingCount > 0) {
+    const count = spec.rubberRingCount;
+    const span = Math.min(len * 0.48, count * 0.16);
+    const startX = count === 2 ? len * 0.18 : -span * 0.2 + len * 0.06;
+    for (let i = 0; i < count; i++) {
+      const t = count === 1 ? 0.5 : i / (count - 1);
+      const x = startX + (t - 0.5) * span;
+      addRubberRing(group, x, r * 1.08, 0.026, rubberTrimRingMat);
+    }
+  }
+}
+
+/**
+ * Creates a detailed composite 3D tech pen from a resolved PenSpec (supports all 6 presets + custom pens!).
  */
 export function buildPenMesh(
-  type: PenType,
+  spec: PenSpec,
   team: Team,
   textures: TechTextureBundle,
 ): THREE.Group {
-  const spec = PEN_SPECS[type];
   const group = new THREE.Group();
-  group.name = `pen_${type}_${team}`;
+  group.name = `pen_${spec.type}_${team}`;
 
-  const bodyColor = team === 'p1' ? spec.colorP1 : spec.colorP2;
-  const accentHex = team === 'p1' ? spec.accentColorP1 : spec.accentColorP2;
+  const isCustom = spec.type === 'custom';
+  const bodyColor =
+    team === 'p1' || isCustom || team === 'ffa0'
+      ? spec.colorP1
+      : team === 'p2'
+        ? spec.colorP2
+        : 0x1d2533;
+  const accentHex = isCustom
+    ? spec.accentColorP1
+    : team === 'p1'
+      ? spec.accentColorP1
+      : team === 'p2'
+        ? spec.accentColorP2
+        : getTeamColorHex(team);
+
   const r = spec.radius;
   const len = spec.length;
+  const base = spec.visualBase;
 
   const metalAccentMat = new THREE.MeshStandardMaterial({
     color: 0xc8d2de,
@@ -77,9 +120,9 @@ export function buildPenMesh(
   const glowBandMat = new THREE.MeshStandardMaterial({
     color: accentHex,
     emissive: accentHex,
-    emissiveIntensity: 0.85,
-    roughness: 0.28,
-    metalness: 0.25,
+    emissiveIntensity: 0.92,
+    roughness: 0.26,
+    metalness: 0.22,
   });
   const rubberMat = new THREE.MeshStandardMaterial({
     color: spec.rubberColor,
@@ -88,9 +131,8 @@ export function buildPenMesh(
     roughness: 0.95,
     metalness: 0.0,
   });
-  // Slight contrasting matte charcoal collar so rubber rings pop visually on dark barrels
   const rubberTrimRingMat = new THREE.MeshStandardMaterial({
-    color: 0x2a313c,
+    color: 0x2c3442,
     roughness: 0.92,
     metalness: 0.02,
   });
@@ -100,7 +142,7 @@ export function buildPenMesh(
     metalness: 0.55,
   });
 
-  if (type === 'ballpoint') {
+  if (base === 'ballpoint') {
     const barrelMat = new THREE.MeshPhysicalMaterial({
       color: bodyColor,
       roughness: 0.22,
@@ -108,8 +150,6 @@ export function buildPenMesh(
       clearcoat: 0.85,
       clearcoatRoughness: 0.14,
     });
-
-    // Main anodized barrel
     const upper = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.98, r * 1.0, len * 0.54, 24),
       barrelMat,
@@ -118,7 +158,6 @@ export function buildPenMesh(
     upper.position.x = -len * 0.13;
     group.add(upper);
 
-    // Subtle LED status band ring
     const statusBand = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 1.03, r * 1.03, 0.055, 24),
       glowBandMat,
@@ -127,7 +166,6 @@ export function buildPenMesh(
     statusBand.position.x = len * 0.14;
     group.add(statusBand);
 
-    // Precision grip section + twin matte rubber damping rings
     const grip = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.94, r * 0.99, len * 0.22, 20),
       metalAccentMat,
@@ -136,10 +174,6 @@ export function buildPenMesh(
     grip.position.x = len * 0.28;
     group.add(grip);
 
-    addRubberRing(group, len * 0.23, r * 1.02, 0.026, rubberTrimRingMat);
-    addRubberRing(group, len * 0.32, r * 1.01, 0.026, rubberTrimRingMat);
-
-    // Tapered titanium cone
     const cone = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.24, r * 0.94, len * 0.16, 20),
       metalAccentMat,
@@ -148,7 +182,6 @@ export function buildPenMesh(
     cone.position.x = len * 0.455;
     group.add(cone);
 
-    // Precision needle tip
     const tip = new THREE.Mesh(
       new THREE.CylinderGeometry(0.01, r * 0.2, 0.1, 14),
       darkCoreMat,
@@ -157,7 +190,6 @@ export function buildPenMesh(
     tip.position.x = len * 0.54;
     group.add(tip);
 
-    // Rear machined cap + plunger
     const tailRing = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.92, r * 1.02, 0.14, 20),
       metalAccentMat,
@@ -173,15 +205,7 @@ export function buildPenMesh(
     plunger.rotation.z = -Math.PI / 2;
     plunger.position.x = -len * 0.53;
     group.add(plunger);
-
-    // CNC titanium pocket clip
-    const clip = new THREE.Mesh(
-      makeClipGeometry(len * 0.34, r * 0.46, 0.03),
-      metalAccentMat,
-    );
-    clip.position.set(-len * 0.43, r * 0.9, 0);
-    group.add(clip);
-  } else if (type === 'fountain') {
+  } else if (base === 'fountain') {
     const lacquerMat = new THREE.MeshPhysicalMaterial({
       color: bodyColor,
       roughness: 0.18,
@@ -190,12 +214,11 @@ export function buildPenMesh(
       clearcoatRoughness: 0.08,
     });
     const trimMetal = new THREE.MeshPhysicalMaterial({
-      color: team === 'p1' ? 0xcfd9e3 : 0xdcb886,
+      color: team === 'p2' && !isCustom ? 0xdcb886 : 0xd2dce6,
       roughness: 0.2,
       metalness: 0.96,
       clearcoat: 0.35,
     });
-
     const pts = [
       new THREE.Vector2(0.0, -len * 0.5),
       new THREE.Vector2(r * 0.68, -len * 0.46),
@@ -209,7 +232,6 @@ export function buildPenMesh(
     body.rotation.z = -Math.PI / 2;
     group.add(body);
 
-    // Illuminated precision rings
     for (const bx of [-len * 0.37, len * 0.12]) {
       const band = new THREE.Mesh(
         new THREE.CylinderGeometry(r * 1.075, r * 1.075, 0.048, 24),
@@ -220,17 +242,11 @@ export function buildPenMesh(
       group.add(band);
     }
 
-    // Twin thick silicone damping O-rings around cap waist
-    addRubberRing(group, -len * 0.16, r * 1.06, 0.032, rubberTrimRingMat);
-    addRubberRing(group, len * 0.01, r * 1.06, 0.032, rubberTrimRingMat);
-
-    // Tail finial
     const finial = new THREE.Mesh(new THREE.SphereGeometry(r * 0.58, 16, 12), trimMetal);
     finial.scale.set(0.55, 1, 1);
     finial.position.x = -len * 0.5;
     group.add(finial);
 
-    // Flared grip section
     const grip = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.72, r * 0.92, len * 0.24, 20),
       rubberMat,
@@ -239,7 +255,6 @@ export function buildPenMesh(
     grip.position.x = len * 0.26;
     group.add(grip);
 
-    // Machined beveled fountain nib plate
     const nibShape = new THREE.Shape();
     nibShape.moveTo(0, -r * 0.44);
     nibShape.lineTo(len * 0.12, -r * 0.52);
@@ -263,25 +278,15 @@ export function buildPenMesh(
     nib.rotation.x = Math.PI / 2;
     nib.position.set(len * 0.34, 0.018, 0);
     group.add(nib);
-
-    // Heavy pocket clip
-    const clip = new THREE.Mesh(
-      makeClipGeometry(len * 0.38, r * 0.54, 0.038),
-      trimMetal,
-    );
-    clip.position.set(-len * 0.37, r * 0.95, 0);
-    group.add(clip);
-  } else if (type === 'pencil') {
-    // Hexagonal woven carbon-fiber drafting pencil
+  } else if (base === 'pencil') {
     const carbonMat = new THREE.MeshPhysicalMaterial({
       map: textures.carbonMap,
-      color: team === 'p1' ? 0xdbeafe : 0xffedd5,
+      color: isCustom ? new THREE.Color(bodyColor).lerp(new THREE.Color(0xffffff), 0.38) : 0xdbeafe,
       roughness: 0.36,
       metalness: 0.38,
       clearcoat: 0.6,
       flatShading: true,
     });
-
     const shaft = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 1.08, r * 1.08, len * 0.68, 6),
       carbonMat,
@@ -290,7 +295,6 @@ export function buildPenMesh(
     shaft.position.x = -len * 0.02;
     group.add(shaft);
 
-    // Knurled metal grip + triple rubber anti-slip bands
     const grip = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 1.05, r * 1.05, len * 0.22, 18),
       metalAccentMat,
@@ -299,11 +303,6 @@ export function buildPenMesh(
     grip.position.x = len * 0.26;
     group.add(grip);
 
-    addRubberRing(group, len * 0.21, r * 1.12, 0.026, rubberTrimRingMat);
-    addRubberRing(group, len * 0.28, r * 1.12, 0.026, rubberTrimRingMat);
-    addRubberRing(group, len * 0.35, r * 1.12, 0.026, rubberTrimRingMat);
-
-    // Glowing grade indicator ring near tail
     const ind = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 1.12, r * 1.12, 0.05, 6),
       glowBandMat,
@@ -312,7 +311,6 @@ export function buildPenMesh(
     ind.position.x = -len * 0.32;
     group.add(ind);
 
-    // Tapered drafting lead sleeve
     const cone = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.22, r * 1.02, len * 0.13, 16),
       metalAccentMat,
@@ -329,7 +327,6 @@ export function buildPenMesh(
     pipe.position.x = len * 0.53;
     group.add(pipe);
 
-    // Ferrule + elastomer eraser cap
     const ferrule = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 1.08, r * 1.08, len * 0.11, 20),
       metalAccentMat,
@@ -345,15 +342,13 @@ export function buildPenMesh(
     eraser.rotation.z = -Math.PI / 2;
     eraser.position.x = -len * 0.51;
     group.add(eraser);
-  } else if (type === 'stylus') {
-    // Tactical Stylus — wide high-grip elastomer rubber sleeve (strongest deceleration!)
+  } else if (base === 'stylus') {
     const titaniumMat = new THREE.MeshPhysicalMaterial({
       color: bodyColor,
       roughness: 0.28,
       metalness: 0.85,
       clearcoat: 0.3,
     });
-
     const core = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.94, r * 0.94, len * 0.84, 24),
       titaniumMat,
@@ -361,21 +356,6 @@ export function buildPenMesh(
     core.rotation.z = -Math.PI / 2;
     group.add(core);
 
-    // Prominent FULL silicone elastomer grip sleeve covering midsection
-    const sleeve = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.08, r * 1.08, len * 0.44, 24),
-      rubberMat,
-    );
-    sleeve.rotation.z = -Math.PI / 2;
-    sleeve.position.x = len * 0.05;
-    group.add(sleeve);
-
-    // Four raised traction rubber ribs around the sleeve
-    for (let i = 0; i < 4; i++) {
-      addRubberRing(group, len * (-0.11 + i * 0.105), r * 1.12, 0.03, rubberTrimRingMat);
-    }
-
-    // Glowing collar rings framing the rubber grip sleeve
     for (const gx of [-len * 0.18, len * 0.28]) {
       const collar = new THREE.Mesh(
         new THREE.CylinderGeometry(r * 1.06, r * 1.06, 0.04, 24),
@@ -386,7 +366,6 @@ export function buildPenMesh(
       group.add(collar);
     }
 
-    // Hex anti-roll CNC collar near tail
     const hexRing = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 1.24, r * 1.24, 0.14, 6),
       metalAccentMat,
@@ -395,7 +374,6 @@ export function buildPenMesh(
     hexRing.position.x = -len * 0.34;
     group.add(hexRing);
 
-    // Soft capacitive rubber dome tail
     const dome = new THREE.Mesh(
       new THREE.SphereGeometry(r * 0.96, 18, 12),
       rubberTrimRingMat,
@@ -403,7 +381,6 @@ export function buildPenMesh(
     dome.position.x = -len * 0.45;
     group.add(dome);
 
-    // Fine stylus emitter cone tip
     const tipCone = new THREE.Mesh(
       new THREE.CylinderGeometry(0.025, r * 0.9, len * 0.16, 20),
       metalAccentMat,
@@ -411,15 +388,13 @@ export function buildPenMesh(
     tipCone.rotation.z = -Math.PI / 2;
     tipCone.position.x = len * 0.47;
     group.add(tipCone);
-  } else if (type === 'marker') {
-    // Stout Dual-Tip Marker with twin WIDE high-friction rubber bumper bands
+  } else if (base === 'marker') {
     const polyMat = new THREE.MeshPhysicalMaterial({
       color: bodyColor,
       roughness: 0.34,
       metalness: 0.24,
       clearcoat: 0.55,
     });
-
     const barrel = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 1.0, r * 1.0, len * 0.66, 24),
       polyMat,
@@ -427,20 +402,6 @@ export function buildPenMesh(
     barrel.rotation.z = -Math.PI / 2;
     group.add(barrel);
 
-    // Twin WIDE anti-slip rubber bumper bands (high brake force!)
-    for (const bx of [-len * 0.18, len * 0.18]) {
-      const band = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 1.11, r * 1.11, 0.26, 24),
-        rubberMat,
-      );
-      band.rotation.z = -Math.PI / 2;
-      band.position.x = bx;
-      group.add(band);
-      addRubberRing(group, bx - 0.11, r * 1.13, 0.026, rubberTrimRingMat);
-      addRubberRing(group, bx + 0.11, r * 1.13, 0.026, rubberTrimRingMat);
-    }
-
-    // Center glowing stripe ring
     const midStripe = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 1.03, r * 1.03, 0.08, 24),
       glowBandMat,
@@ -448,7 +409,6 @@ export function buildPenMesh(
     midStripe.rotation.z = -Math.PI / 2;
     group.add(midStripe);
 
-    // Twin tapered chamfered end caps (dual-tip silhouette)
     const capF = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.66, r * 0.98, len * 0.18, 20),
       metalAccentMat,
@@ -465,7 +425,6 @@ export function buildPenMesh(
     capB.position.x = -len * 0.41;
     group.add(capB);
 
-    // Broad glowing end cap indicators
     const tipCap = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.48, r * 0.62, 0.09, 18),
       glowBandMat,
@@ -474,22 +433,25 @@ export function buildPenMesh(
     tipCap.position.x = len * 0.52;
     group.add(tipCap);
 
-    // Heavy flat clip
-    const clip = new THREE.Mesh(
-      makeClipGeometry(len * 0.3, r * 0.42, 0.032),
-      metalAccentMat,
-    );
-    clip.position.set(-len * 0.25, r * 0.96, 0);
-    group.add(clip);
+    if (!isCustom) {
+      // Preset marker twin wide bumper bands
+      for (const bx of [-len * 0.18, len * 0.18]) {
+        const band = new THREE.Mesh(
+          new THREE.CylinderGeometry(r * 1.11, r * 1.11, 0.26, 24),
+          rubberMat,
+        );
+        band.rotation.z = -Math.PI / 2;
+        band.position.x = bx;
+        group.add(band);
+      }
+    }
   } else {
-    // Fineliner Zero — ultra-slim precision needle pen with FIVE micro O-ring dampers!
     const alloyMat = new THREE.MeshPhysicalMaterial({
       color: bodyColor,
       roughness: 0.2,
       metalness: 0.88,
       clearcoat: 0.72,
     });
-
     const barrel = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.98, r * 0.98, len * 0.72, 20),
       alloyMat,
@@ -498,12 +460,6 @@ export function buildPenMesh(
     barrel.position.x = -len * 0.04;
     group.add(barrel);
 
-    // Five micro O-ring silicone damper beads spaced along grip
-    for (let i = 0; i < 5; i++) {
-      addRubberRing(group, len * (0.04 + i * 0.06), r * 1.1, 0.022, rubberTrimRingMat);
-    }
-
-    // Long stainless ferrule + ultra-fine needle tip
     const cone = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.34, r * 0.92, len * 0.14, 18),
       metalAccentMat,
@@ -520,7 +476,6 @@ export function buildPenMesh(
     needle.position.x = len * 0.51;
     group.add(needle);
 
-    // Rear glow tail plug
     const plug = new THREE.Mesh(
       new THREE.CylinderGeometry(r * 0.72, r * 0.9, 0.16, 16),
       glowBandMat,
@@ -528,12 +483,25 @@ export function buildPenMesh(
     plug.rotation.z = -Math.PI / 2;
     plug.position.x = -len * 0.45;
     group.add(plug);
+  }
 
+  // Add visible rubber grip rings / full elastomer sleeve matching physics shapes
+  if (isCustom || base !== 'marker') {
+    addCustomRubberOverlay(group, spec, rubberMat, rubberTrimRingMat);
+  } else {
+    addRubberRing(group, -len * 0.18 - 0.11, r * 1.13, 0.026, rubberTrimRingMat);
+    addRubberRing(group, -len * 0.18 + 0.11, r * 1.13, 0.026, rubberTrimRingMat);
+    addRubberRing(group, len * 0.18 - 0.11, r * 1.13, 0.026, rubberTrimRingMat);
+    addRubberRing(group, len * 0.18 + 0.11, r * 1.13, 0.026, rubberTrimRingMat);
+  }
+
+  // Optional CNC titanium pocket clip
+  if (spec.hasClip) {
     const clip = new THREE.Mesh(
-      makeClipGeometry(len * 0.32, r * 0.48, 0.026),
+      makeClipGeometry(len * 0.33, r * 0.46, 0.03),
       metalAccentMat,
     );
-    clip.position.set(-len * 0.39, r * 0.9, 0);
+    clip.position.set(-len * 0.39, r * 0.92, 0);
     group.add(clip);
   }
 
@@ -547,10 +515,6 @@ export function buildPenMesh(
   return group;
 }
 
-/**
- * Builds the sleek obsidian high-tech aerospace battle bench (no obstacles!),
- * with glowing cyan/amber edge rail strips, corner titanium mounts, and extended dark grid floor.
- */
 export function buildTechDeskEnvironment(
   textures: TechTextureBundle,
 ): { group: THREE.Group; topMaterial: THREE.MeshStandardMaterial } {
@@ -585,7 +549,6 @@ export function buildTechDeskEnvironment(
   tabletop.castShadow = true;
   env.add(tabletop);
 
-  // Subtle recessed LED edge strips along front (+Z cyan) and rear (-Z amber) edges
   const stripFront = new THREE.Mesh(
     new THREE.BoxGeometry(DESK_WIDTH - 1.2, 0.06, 0.05),
     new THREE.MeshBasicMaterial({ color: 0x22d3ee }),
@@ -600,7 +563,6 @@ export function buildTechDeskEnvironment(
   stripBack.position.set(0, -DESK_THICKNESS * 0.32, -DESK_DEPTH / 2 - 0.015);
   env.add(stripBack);
 
-  // Side thin cool-slate edge guide lines
   const sideRailMat = new THREE.MeshBasicMaterial({ color: 0x475569 });
   for (const sx of [-1, 1]) {
     const rail = new THREE.Mesh(
@@ -611,7 +573,6 @@ export function buildTechDeskEnvironment(
     env.add(rail);
   }
 
-  // CNC dark aluminum under-frame apron
   const frameMat = new THREE.MeshStandardMaterial({
     color: 0x161d29,
     roughness: 0.42,
@@ -626,7 +587,6 @@ export function buildTechDeskEnvironment(
   apron.receiveShadow = true;
   env.add(apron);
 
-  // Four angled aerospace alloy legs
   const legMat = new THREE.MeshStandardMaterial({
     color: 0x242e3e,
     roughness: 0.34,
@@ -650,7 +610,6 @@ export function buildTechDeskEnvironment(
     env.add(leg);
   }
 
-  // Extended dark architectural grid floor below
   const floor = new THREE.Mesh(
     new THREE.PlaneGeometry(110, 110),
     new THREE.MeshStandardMaterial({

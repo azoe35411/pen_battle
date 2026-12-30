@@ -10,17 +10,24 @@ import {
 import { ContactEventPayload, DeskPhysicsWorld, PhysicsPen } from './physics';
 import { createTechTextures, TechTextureBundle } from './textures';
 import {
+  AiPenChoice,
   ARENAS,
   ArenaId,
+  BASE_PEN_ORDER,
   CameraPreset,
+  CustomPenConfig,
+  DEFAULT_CUSTOM_PEN,
   DESK_DEPTH,
   DESK_WIDTH,
   Difficulty,
+  FFA_PALETTE,
   GameMode,
   GamePhase,
   GameSnapshot,
-  PEN_SPECS,
+  getTeamColorHex,
+  getTeamLabel,
   PenType,
+  resolvePenSpec,
   Team,
 } from './types';
 
@@ -40,9 +47,8 @@ interface SparkParticle {
   scale: number;
 }
 
-const STORAGE_KEY = 'desk_flick_tech_v2';
+const STORAGE_KEY = 'desk_flick_tech_v3';
 
-// Pre-allocated math helpers outside the render loop (zero GC)
 const _vec3A = new THREE.Vector3();
 const _vec3B = new THREE.Vector3();
 const _vec3C = new THREE.Vector3();
@@ -84,11 +90,17 @@ function detectSoftwareGl(): boolean {
   }
 }
 
+function randomBasePen(): PenType {
+  return BASE_PEN_ORDER[Math.floor(Math.random() * BASE_PEN_ORDER.length)];
+}
+
 function loadPrefs(): Partial<{
   mode: GameMode;
   arenaId: ArenaId;
   difficulty: Difficulty;
   selectedPenType: PenType;
+  aiPenChoice: AiPenChoice;
+  customPen: CustomPenConfig;
   muted: boolean;
   winStreak: number;
   totalWins: number;
@@ -117,6 +129,7 @@ export class DeskFlickEngine {
 
   private readonly entityGroup = new THREE.Group();
   private penEntries: VisualPenEntry[] = [];
+  private previewPenMesh: THREE.Group | null = null;
 
   // Precision laser aiming gizmos
   private readonly aimGroup = new THREE.Group();
@@ -132,17 +145,22 @@ export class DeskFlickEngine {
   private readonly sparks: SparkParticle[] = [];
   private static readonly MAX_SPARKS = 56;
 
-  // Game state — defaults to rich obstacle-free 5v5 squad showcase
+  // Game state
   private phase: GamePhase = 'title';
   private mode: GameMode = '5v5';
   private arenaId: ArenaId = 'standard';
   private difficulty: Difficulty = 'normal';
   private selectedPenType: PenType = 'stylus';
+  private aiPenChoice: AiPenChoice = 'random';
+  private customPen: CustomPenConfig = { ...DEFAULT_CUSTOM_PEN };
+  private customizing = false;
   private cameraPreset: CameraPreset = 'angled';
   private turn: Team = 'p1';
+  private ffaTurnIndex = 0;
   private round = 1;
   private scoreP1 = 0;
   private scoreP2 = 0;
+  private playerRank: number | null = null;
   private roundWinner: Team | 'draw' | null = null;
   private matchWinner: Team | null = null;
   private winStreak = 0;
@@ -180,7 +198,6 @@ export class DeskFlickEngine {
   private lastSnapshotEmit = 0;
   private lastHoverRaycast = 0;
 
-  // Bound event listeners
   private readonly handleResizeBound: () => void;
   private readonly handlePointerDownBound: (e: PointerEvent) => void;
   private readonly handlePointerMoveBound: (e: PointerEvent) => void;
@@ -194,15 +211,17 @@ export class DeskFlickEngine {
     this.isSoftwareGl = detectSoftwareGl();
 
     const prefs = loadPrefs();
-    if (prefs.mode && ['5v5', '3v3', '1v1', 'local'].includes(prefs.mode)) {
+    if (prefs.mode && ['5v5', '3v3', '1v1', 'ffa', 'local'].includes(prefs.mode)) {
       this.mode = prefs.mode;
     }
     if (prefs.arenaId && ARENAS.some((a) => a.id === prefs.arenaId)) {
       this.arenaId = prefs.arenaId;
     }
     if (prefs.difficulty) this.difficulty = prefs.difficulty;
-    if (prefs.selectedPenType && PEN_SPECS[prefs.selectedPenType]) {
-      this.selectedPenType = prefs.selectedPenType;
+    if (prefs.selectedPenType) this.selectedPenType = prefs.selectedPenType;
+    if (prefs.aiPenChoice) this.aiPenChoice = prefs.aiPenChoice;
+    if (prefs.customPen) {
+      this.customPen = { ...DEFAULT_CUSTOM_PEN, ...prefs.customPen };
     }
     if (typeof prefs.winStreak === 'number') this.winStreak = prefs.winStreak;
     if (typeof prefs.totalWins === 'number') this.totalWins = prefs.totalWins;
@@ -231,17 +250,14 @@ export class DeskFlickEngine {
     this.renderer.domElement.style.touchAction = 'none';
     container.appendChild(this.renderer.domElement);
 
-    // Obsidian aerospace studio scene + horizon-matched fog
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0b0f17);
     this.scene.fog = new THREE.Fog(0x0b0f17, 24, 58);
 
-    // Mandatory studio reflection environment map for metallic barrels/clips/nibs
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    // Camera
     this.camera = new THREE.PerspectiveCamera(42, width / height, 0.2, 100);
     this.camera.position.copy(CAMERA_PRESETS.angled.pos);
 
@@ -250,7 +266,7 @@ export class DeskFlickEngine {
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.08;
     this.controls.enablePan = false;
-    this.controls.minDistance = 6.5;
+    this.controls.minDistance = 4.2;
     this.controls.maxDistance = 23.0;
     this.controls.minPolarAngle = 0.14;
     this.controls.maxPolarAngle = Math.PI * 0.46;
@@ -259,7 +275,6 @@ export class DeskFlickEngine {
     });
     this.controls.update();
 
-    // Balanced cool/warm precision tech lighting rig (<= 3 lights, 1 shadow caster)
     const hemiLight = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 0.95);
     this.scene.add(hemiLight);
 
@@ -278,12 +293,10 @@ export class DeskFlickEngine {
     keyLight.shadow.normalBias = 0.025;
     this.scene.add(keyLight);
 
-    // Subtle warm-amber rim highlight separating brushed titanium edges from obsidian bg
     const rimLight = new THREE.DirectionalLight(0xfed7aa, 0.85);
     rimLight.position.set(-9.5, 7.0, -10.0);
     this.scene.add(rimLight);
 
-    // Procedural tech textures & open arena bench
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createTechTextures(maxAniso);
     const deskEnv = buildTechDeskEnvironment(this.textures);
@@ -292,11 +305,10 @@ export class DeskFlickEngine {
     this.scene.add(deskEnv.group);
     this.scene.add(this.entityGroup);
 
-    // Pure obstacle-free rigid-body physics with rubber grip damping
     this.physics = new DeskPhysicsWorld((ev) => this.handlePhysicsContact(ev));
     this.physics.setArenaPhysics(this.arenaId);
 
-    // Precision laser aiming gizmos
+    // Laser aiming gizmos
     this.anchorRing = new THREE.Mesh(
       new THREE.RingGeometry(0.14, 0.21, 24),
       new THREE.MeshBasicMaterial({
@@ -353,7 +365,7 @@ export class DeskFlickEngine {
     this.aimGroup.visible = false;
     this.scene.add(this.aimGroup);
 
-    // Impact spark pool (instanced)
+    // Impact sparks
     const sparkGeo = new THREE.SphereGeometry(0.055, 6, 6);
     const sparkMat = new THREE.MeshBasicMaterial({
       color: 0x7dd3fc,
@@ -378,7 +390,6 @@ export class DeskFlickEngine {
     }
     this.sparksMesh.instanceMatrix.needsUpdate = true;
 
-    // Bind events
     this.handleResizeBound = this.onResize.bind(this);
     this.handlePointerDownBound = this.onPointerDown.bind(this);
     this.handlePointerMoveBound = this.onPointerMove.bind(this);
@@ -415,27 +426,41 @@ export class DeskFlickEngine {
           arenaId: this.arenaId,
           difficulty: this.difficulty,
           selectedPenType: this.selectedPenType,
+          aiPenChoice: this.aiPenChoice,
+          customPen: this.customPen,
           muted: this.audio.isMuted(),
           winStreak: this.winStreak,
           totalWins: this.totalWins,
         }),
       );
     } catch {
-      // ignore storage quota errors
+      // ignore storage errors
     }
+  }
+
+  private isHumanTurn(): boolean {
+    if (this.phase !== 'aiming') return false;
+    if (this.mode === 'local') return true;
+    if (this.mode === 'ffa') return this.turn === 'ffa0';
+    return this.turn === 'p1';
   }
 
   // ---- Public UI Control API ----
 
   public startGame(): void {
     this.audio.unlock();
+    this.customizing = false;
+    this.clearPreviewPen();
     this.round = 1;
     this.scoreP1 = 0;
     this.scoreP2 = 0;
+    this.playerRank = null;
     this.roundWinner = null;
     this.matchWinner = null;
-    this.turn = 'p1';
-    this.lastEvent = '拖动己方任意笔身蓄力弹射';
+    this.ffaTurnIndex = 0;
+    this.turn = this.mode === 'ffa' ? 'ffa0' : 'p1';
+    this.lastEvent =
+      this.mode === 'ffa' ? '大乱斗开始：成为最后一支留在台面的笔' : '拖动己方任意笔身蓄力弹射';
     this.setupRoundEntities(true);
     this.phase = 'aiming';
     this.setCameraPreset('angled');
@@ -444,7 +469,7 @@ export class DeskFlickEngine {
 
   public nextRound(): void {
     this.audio.unlock();
-    if (this.phase === 'match_end') {
+    if (this.phase === 'match_end' || this.mode === 'ffa') {
       this.startGame();
       return;
     }
@@ -454,14 +479,17 @@ export class DeskFlickEngine {
     this.setupRoundEntities(true);
     if (this.turn === 'p2' && this.mode !== 'local') {
       this.phase = 'ai_thinking';
-      this.aiTimer = 0.6;
+      this.aiTimer = 0.55;
       this.aiPlan = null;
       this.lastEvent = '对手正在锁定目标';
     } else {
       this.phase = 'aiming';
-      this.lastEvent = this.mode === 'local'
-        ? (this.turn === 'p1' ? '轮到蓝方出击' : '轮到橙方出击')
-        : '轮到你出击';
+      this.lastEvent =
+        this.mode === 'local'
+          ? this.turn === 'p1'
+            ? '轮到蓝方出击'
+            : '轮到橙方出击'
+          : '轮到你出击';
     }
     this.setCameraPreset('angled');
     this.emitSnapshot(true);
@@ -471,6 +499,10 @@ export class DeskFlickEngine {
     if (this.mode === mode) return;
     this.mode = mode;
     this.savePrefs();
+    if (this.customizing) {
+      this.emitSnapshot(true);
+      return;
+    }
     if (this.phase !== 'title') {
       this.startGame();
     } else {
@@ -499,12 +531,72 @@ export class DeskFlickEngine {
     if (this.selectedPenType === type) return;
     this.selectedPenType = type;
     this.savePrefs();
-    if (
-      (this.mode === '1v1' || this.mode === 'local') &&
-      (this.phase === 'title' ||
-        (this.phase === 'aiming' && this.round === 1 && this.scoreP1 === 0 && this.scoreP2 === 0))
-    ) {
-      this.setupRoundEntities(this.phase !== 'title');
+    if (!this.customizing) {
+      if (this.phase === 'title') {
+        this.setupRoundEntities(false);
+      } else if (
+        (this.mode === '1v1' || this.mode === 'local' || this.mode === 'ffa') &&
+        this.phase === 'aiming' &&
+        this.round === 1 &&
+        this.scoreP1 === 0 &&
+        this.scoreP2 === 0
+      ) {
+        this.setupRoundEntities(true);
+      }
+    }
+    this.emitSnapshot(true);
+  }
+
+  public setAiPenChoice(choice: AiPenChoice): void {
+    if (this.aiPenChoice === choice) return;
+    this.aiPenChoice = choice;
+    this.savePrefs();
+    if (!this.customizing) {
+      if (this.phase === 'title') {
+        this.setupRoundEntities(false);
+      } else if (
+        this.mode === '1v1' &&
+        this.phase === 'aiming' &&
+        this.round === 1 &&
+        this.scoreP1 === 0 &&
+        this.scoreP2 === 0
+      ) {
+        this.setupRoundEntities(true);
+      }
+    }
+    this.emitSnapshot(true);
+  }
+
+  public setCustomizing(open: boolean): void {
+    this.customizing = open;
+    if (open) {
+      this.selectedPenType = 'custom';
+      this.aimGroup.visible = false;
+      this.buildOrRefreshPreviewPen();
+      this.cameraGoalPos.set(0.6, 2.35, 3.85);
+      this.cameraGoalTarget.set(0, 0.35, -0.35);
+      this.cameraTransitionActive = true;
+    } else {
+      this.clearPreviewPen();
+      if (this.phase === 'title') {
+        this.setupRoundEntities(false);
+      } else {
+        this.setupRoundEntities(true);
+      }
+      this.setCameraPreset(this.cameraPreset);
+    }
+    this.savePrefs();
+    this.emitSnapshot(true);
+  }
+
+  public updateCustomPen(patch: Partial<CustomPenConfig>): void {
+    this.customPen = { ...this.customPen, ...patch };
+    this.selectedPenType = 'custom';
+    this.savePrefs();
+    if (this.customizing) {
+      this.buildOrRefreshPreviewPen();
+    } else if (this.phase === 'title') {
+      this.setupRoundEntities(false);
     }
     this.emitSnapshot(true);
   }
@@ -530,7 +622,31 @@ export class DeskFlickEngine {
     this.startGame();
   }
 
-  // ---- Pure Open-Arena Pen Lineup Setup (Zero Obstacles!) ----
+  // ---- Custom Pen Live 3D Showcase ----
+
+  private clearPreviewPen(): void {
+    if (this.previewPenMesh) {
+      this.scene.remove(this.previewPenMesh);
+      this.previewPenMesh = null;
+    }
+    this.entityGroup.visible = true;
+  }
+
+  private buildOrRefreshPreviewPen(): void {
+    if (this.previewPenMesh) {
+      this.scene.remove(this.previewPenMesh);
+      this.previewPenMesh = null;
+    }
+    this.entityGroup.visible = false;
+    const spec = resolvePenSpec('custom', this.customPen);
+    const mesh = buildPenMesh(spec, 'p1', this.textures);
+    mesh.position.set(0, 0.85, 0);
+    mesh.scale.setScalar(1.32);
+    this.scene.add(mesh);
+    this.previewPenMesh = mesh;
+  }
+
+  // ---- Pure Open-Arena Pen Lineup Setup ----
 
   private clearRoundEntities(): void {
     this.physics.clearPens();
@@ -544,15 +660,35 @@ export class DeskFlickEngine {
     this.aimGroup.visible = false;
   }
 
+  private resolveAiPenType(): PenType {
+    return this.aiPenChoice === 'random' ? randomBasePen() : this.aiPenChoice;
+  }
+
   private setupRoundEntities(isMatchStart: boolean): void {
     this.clearRoundEntities();
 
     const lineup: { team: Team; type: PenType; x: number; z: number; rotY: number }[] = [];
 
-    if (this.mode === '5v5') {
-      // Showcase ALL 6 distinct high-tech pen models in a sharp V-echelon formation!
-      const p1Squad: PenType[] = ['stylus', 'pencil', 'fountain', 'marker', 'ballpoint'];
-      const p2Squad: PenType[] = ['fineliner', 'marker', 'fountain', 'pencil', 'stylus'];
+    if (this.mode === 'ffa') {
+      // Battle Royale: 6 distinct fighters arranged in a crisp circle facing inward!
+      const count = 6;
+      const radiusX = 4.25;
+      const radiusZ = 3.25;
+      for (let i = 0; i < count; i++) {
+        // Place player (ffa0) at the bottom (+Z) closest to camera
+        const ang = Math.PI / 2 + (i / count) * Math.PI * 2;
+        const x = Math.cos(ang) * radiusX;
+        const z = Math.sin(ang) * radiusZ;
+        const rotY = Math.atan2(z, -x); // Point nose (+X) roughly toward center (0,0)
+        const type: PenType = i === 0 ? this.selectedPenType : randomBasePen();
+        lineup.push({ team: FFA_PALETTE[i].team, type, x, z, rotY });
+      }
+    } else if (this.mode === '5v5') {
+      const p1Squad: PenType[] = ['stylus', 'pencil', this.selectedPenType === 'custom' ? 'custom' : 'fountain', 'marker', 'ballpoint'];
+      const p2Squad: PenType[] =
+        this.aiPenChoice === 'random'
+          ? [randomBasePen(), randomBasePen(), randomBasePen(), randomBasePen(), randomBasePen()]
+          : [this.aiPenChoice, 'marker', 'fountain', 'pencil', 'fineliner'];
       const xs = [-4.6, -2.3, 0.0, 2.3, 4.6];
       for (let i = 0; i < 5; i++) {
         const zOff = Math.abs(i - 2) * 0.45;
@@ -572,42 +708,40 @@ export class DeskFlickEngine {
         });
       }
     } else if (this.mode === '3v3') {
-      const p1Squad: PenType[] = ['stylus', 'fountain', 'pencil'];
-      const p2Squad: PenType[] = ['fineliner', 'marker', 'ballpoint'];
+      const p1Squad: PenType[] = ['stylus', this.selectedPenType === 'custom' ? 'custom' : 'fountain', 'pencil'];
+      const p2Squad: PenType[] =
+        this.aiPenChoice === 'random'
+          ? [randomBasePen(), randomBasePen(), randomBasePen()]
+          : [this.aiPenChoice, this.aiPenChoice, randomBasePen()];
       const xs = [-3.0, 0.0, 3.0];
       for (let i = 0; i < 3; i++) {
         lineup.push({ team: 'p1', type: p1Squad[i], x: xs[i], z: 2.65, rotY: 0.06 * (i - 1) });
         lineup.push({ team: 'p2', type: p2Squad[i], x: xs[i], z: -2.65, rotY: Math.PI - 0.06 * (i - 1) });
       }
     } else {
-      // 1v1 or Local 2P duel using selected pen model
+      // 1v1 or Local 2P
       const p1Type = this.selectedPenType;
-      const p2Type: PenType =
-        p1Type === 'fountain'
-          ? 'marker'
-          : p1Type === 'stylus'
-            ? 'ballpoint'
-            : p1Type === 'pencil'
-              ? 'fineliner'
-              : 'fountain';
+      const p2Type = this.mode === 'local' ? randomBasePen() : this.resolveAiPenType();
       lineup.push({ team: 'p1', type: p1Type, x: -0.2, z: 2.75, rotY: 0.08 });
       lineup.push({ team: 'p2', type: p2Type, x: 0.2, z: -2.75, rotY: Math.PI - 0.08 });
     }
 
     lineup.forEach((item, idx) => {
+      const spec = resolvePenSpec(item.type, this.customPen);
       const id = `${item.team}_${idx}`;
-      const phys = this.physics.addPen(id, item.team, item.type, item.x, item.z, item.rotY);
-      const mesh = buildPenMesh(item.type, item.team, this.textures);
+      const phys = this.physics.addPen(id, item.team, spec, item.x, item.z, item.rotY);
+      const mesh = buildPenMesh(spec, item.team, this.textures);
 
-      // Generous invisible hitbox proxy for effortless grabbing anywhere along the barrel
-      const spec = PEN_SPECS[item.type];
       const hitGeo = new THREE.BoxGeometry(spec.length + 0.36, 0.56, 0.72);
       const hitMat = new THREE.MeshBasicMaterial({ visible: false });
       const hitProxy = new THREE.Mesh(hitGeo, hitMat);
       hitProxy.userData.penIndex = idx;
       mesh.add(hitProxy);
 
-      const haloColor = item.team === 'p1' ? 0x22d3ee : 0xf97316;
+      const haloColor =
+        item.type === 'custom' && item.team === 'p1'
+          ? this.customPen.accentColor
+          : getTeamColorHex(item.team);
       const halo = buildTurnHaloMesh(spec.length * 0.45, haloColor);
       halo.visible = isMatchStart && item.team === this.turn;
       this.entityGroup.add(halo);
@@ -620,7 +754,8 @@ export class DeskFlickEngine {
   }
 
   private syncMeshesFromPhysics(): void {
-    const showTurnHalo = this.phase === 'aiming' || this.phase === 'ai_thinking';
+    const showTurnHalo =
+      !this.customizing && (this.phase === 'aiming' || this.phase === 'ai_thinking');
     for (const entry of this.penEntries) {
       const b = entry.phys.body;
       entry.mesh.position.set(b.position.x, b.position.y, b.position.z);
@@ -634,15 +769,15 @@ export class DeskFlickEngine {
         const scale = isHovered ? 1.09 : 0.94 + Math.sin(performance.now() * 0.0045) * 0.035;
         entry.halo.scale.set(scale, scale, 1);
         const mat = entry.halo.material as THREE.MeshBasicMaterial;
-        mat.opacity = isHovered ? 0.95 : 0.34;
+        mat.opacity = isHovered ? 0.95 : 0.36;
       }
     }
   }
 
-  // ---- Collision Feedback (Foley + Sparks + Micro-Shake) ----
+  // ---- Collision Feedback ----
 
   private handlePhysicsContact(ev: ContactEventPayload): void {
-    if (this.phase === 'title') return;
+    if (this.phase === 'title' || this.customizing) return;
     this.audio.playCollision(ev.kind, ev.intensity);
 
     if (ev.kind === 'pen_pen' && ev.intensity > 0.22) {
@@ -704,8 +839,7 @@ export class DeskFlickEngine {
   }
 
   private pickActivePen(e: PointerEvent): { entry: VisualPenEntry; point: THREE.Vector3 } | null {
-    if (this.phase !== 'aiming') return null;
-    if (this.mode !== 'local' && this.turn !== 'p1') return null;
+    if (this.customizing || !this.isHumanTurn()) return null;
 
     this.updatePointerNdc(e);
     _raycaster.setFromCamera(_pointerNdc, this.camera);
@@ -745,7 +879,7 @@ export class DeskFlickEngine {
     _quatA.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w).invert();
     localPos.applyQuaternion(_quatA);
 
-    const spec = PEN_SPECS[pick.entry.phys.type];
+    const spec = pick.entry.phys.spec;
     this.dragLocalX = THREE.MathUtils.clamp(localPos.x, -spec.length * 0.42, spec.length * 0.42);
 
     _vec3C.set(this.dragLocalX, 0.14, 0);
@@ -767,7 +901,7 @@ export class DeskFlickEngine {
       { x: 0, z: -1 },
       0,
       this.dragLocalX,
-      this.turn === 'p1' ? 0x22d3ee : 0xf97316,
+      getTeamColorHex(this.turn),
     );
     this.emitSnapshot(true);
   }
@@ -794,7 +928,7 @@ export class DeskFlickEngine {
           this.dragDirXZ,
           this.dragPowerNorm,
           this.dragLocalX,
-          this.turn === 'p1' ? 0x22d3ee : 0xf97316,
+          getTeamColorHex(this.turn),
         );
         this.emitSnapshot(false);
       }
@@ -834,9 +968,9 @@ export class DeskFlickEngine {
   }
 
   private onKeyDown(e: KeyboardEvent): void {
-    if (e.code === 'KeyR') {
+    if (e.code === 'KeyR' && !this.customizing) {
       this.setCameraPreset('angled');
-    } else if (e.code === 'KeyV') {
+    } else if (e.code === 'KeyV' && !this.customizing) {
       const order: CameraPreset[] = ['angled', 'top', 'side'];
       const next = order[(order.indexOf(this.cameraPreset) + 1) % order.length];
       this.setCameraPreset(next);
@@ -853,8 +987,8 @@ export class DeskFlickEngine {
     this.aimGroup.visible = true;
     this.anchorRing.position.set(anchor.x, 0.22, anchor.z);
 
-    if (powerNorm > 0.8) _color.setHex(0xf43f5e);
-    else if (powerNorm > 0.48) _color.setHex(0xfbbf24);
+    if (powerNorm > 0.82) _color.setHex(0xf43f5e);
+    else if (powerNorm > 0.5) _color.setHex(0xfbbf24);
     else _color.setHex(baseColorHex);
 
     (this.anchorRing.material as THREE.MeshBasicMaterial).color.copy(_color);
@@ -886,9 +1020,8 @@ export class DeskFlickEngine {
     );
     pullPos.needsUpdate = true;
 
-    // Preview distance adjusts subtly to visually hint rubber grip braking!
     const activeEntry = this.draggingPen || this.aiPlan?.entry;
-    const brakeRatio = activeEntry ? PEN_SPECS[activeEntry.phys.type].rubberBrakeFactor : 0.35;
+    const brakeRatio = activeEntry ? activeEntry.phys.spec.rubberBrakeFactor : 0.35;
     const gripScale = this.arenaId === 'glide' ? 1.28 : this.arenaId === 'grip' ? 0.68 : 1.0;
     const reachScale = Math.max(0.55, (1.18 - brakeRatio * 0.52) * gripScale);
 
@@ -910,7 +1043,6 @@ export class DeskFlickEngine {
     }
     this.trajectoryDots.instanceMatrix.needsUpdate = true;
 
-    // Spin arc hint on off-center strikes
     if (activeEntry && Math.abs(localX) > 0.25 && powerNorm > 0.1) {
       this.spinArcLine.visible = true;
       const b = activeEntry.phys.body;
@@ -953,12 +1085,15 @@ export class DeskFlickEngine {
     this.emitSnapshot(true);
   }
 
-  // ---- Smart AI Opponent ----
+  // ---- Smart Multi-Faction AI ----
 
   private planAiShot(): void {
-    const myPens = this.penEntries.filter((p) => !p.phys.fallen && p.phys.team === 'p2');
-    const enemyPens = this.penEntries.filter((p) => !p.phys.fallen && p.phys.team === 'p1');
-    if (myPens.length === 0 || enemyPens.length === 0) return;
+    const myPens = this.penEntries.filter((p) => !p.phys.fallen && p.phys.team === this.turn);
+    const enemyPens = this.penEntries.filter((p) => !p.phys.fallen && p.phys.team !== this.turn);
+    if (myPens.length === 0 || enemyPens.length === 0) {
+      this.evaluateAfterSimulation();
+      return;
+    }
 
     let bestScore = -Infinity;
     let bestShot: {
@@ -970,7 +1105,7 @@ export class DeskFlickEngine {
 
     for (const me of myPens) {
       const mp = me.phys.body.position;
-      const mySpec = PEN_SPECS[me.phys.type];
+      const mySpec = me.phys.spec;
       for (const foe of enemyPens) {
         const fp = foe.phys.body.position;
         const dx = fp.x - mp.x;
@@ -982,9 +1117,8 @@ export class DeskFlickEngine {
           Math.abs(fp.x) / (DESK_WIDTH / 2),
           Math.abs(fp.z) / (DESK_DEPTH / 2),
         );
-        // Prefer heavy pens when knocking rivals far, agile pens close up
         const massBonus = mySpec.mass * 1.1;
-        const score = 10 - dist * 0.65 + edgeProximity * 4.8 + massBonus + Math.random() * 1.2;
+        const score = 10 - dist * 0.65 + edgeProximity * 4.8 + massBonus + Math.random() * 1.5;
         if (score > bestScore) {
           bestScore = score;
           const gripBoost = 1 + mySpec.rubberBrakeFactor * 0.25;
@@ -1009,7 +1143,7 @@ export class DeskFlickEngine {
 
     this.aiPlan = {
       ...bestShot,
-      previewDuration: 0.68,
+      previewDuration: this.mode === 'ffa' ? 0.52 : 0.68,
       elapsed: 0,
     };
   }
@@ -1021,14 +1155,73 @@ export class DeskFlickEngine {
       if (entry.phys.fallen && !entry.phys.fallAnnounced) {
         entry.phys.fallAnnounced = true;
         this.audio.playFallOff();
-        this.simSlowMoTimer = 0.38;
-        this.lastEvent = entry.phys.team === 'p1' ? '我方单位出界' : '击落对手单位';
+        this.simSlowMoTimer = 0.35;
+
+        if (this.mode === 'ffa') {
+          const aliveNow = this.penEntries.filter((p) => !p.phys.fallen).length;
+          if (entry.phys.team === 'ffa0' && this.playerRank === null) {
+            this.playerRank = aliveNow + 1;
+          }
+          const lbl = getTeamLabel(entry.phys.team, 'ffa');
+          this.lastEvent = `${lbl}出局 · 剩余 ${aliveNow} 支`;
+        } else {
+          this.lastEvent = entry.phys.team === 'p1' ? '我方单位出界' : '击落对手单位';
+        }
         this.emitSnapshot(true);
       }
     }
   }
 
   private evaluateAfterSimulation(): void {
+    if (this.mode === 'ffa') {
+      const alive = this.penEntries.filter((p) => !p.phys.fallen);
+      if (alive.length <= 1) {
+        const champ = alive[0]?.phys.team || null;
+        this.matchWinner = champ;
+        this.roundWinner = champ || 'draw';
+        this.phase = 'match_end';
+        if (champ === 'ffa0') {
+          this.playerRank = 1;
+          this.scoreP1 += 1;
+          this.winStreak += 1;
+          this.totalWins += 1;
+          this.audio.playResultChime(true);
+          this.lastEvent = '大乱斗冠军！';
+        } else {
+          this.winStreak = 0;
+          this.audio.playResultChime(false);
+          this.lastEvent = champ ? `${getTeamLabel(champ, 'ffa')}夺得冠军` : '全员出界';
+        }
+        this.savePrefs();
+        this.emitSnapshot(true);
+        return;
+      }
+
+      // Cycle cleanly to next surviving fighter
+      for (let step = 1; step <= FFA_PALETTE.length; step++) {
+        const nextIdx = (this.ffaTurnIndex + step) % FFA_PALETTE.length;
+        const nextTeam = FFA_PALETTE[nextIdx].team;
+        if (alive.some((p) => p.phys.team === nextTeam)) {
+          this.ffaTurnIndex = nextIdx;
+          this.turn = nextTeam;
+          break;
+        }
+      }
+
+      if (this.turn === 'ffa0') {
+        this.phase = 'aiming';
+        this.lastEvent = '轮到你出击';
+      } else {
+        this.phase = 'ai_thinking';
+        this.aiTimer = 0.4;
+        this.aiPlan = null;
+        this.lastEvent = `${getTeamLabel(this.turn, 'ffa')} 瞄准中`;
+      }
+      this.emitSnapshot(true);
+      return;
+    }
+
+    // Standard Team / 1v1 / Local 2P
     const aliveP1 = this.penEntries.filter((p) => p.phys.team === 'p1' && !p.phys.fallen).length;
     const aliveP2 = this.penEntries.filter((p) => p.phys.team === 'p2' && !p.phys.fallen).length;
 
@@ -1076,9 +1269,12 @@ export class DeskFlickEngine {
       this.lastEvent = '对手正在锁定目标';
     } else {
       this.phase = 'aiming';
-      this.lastEvent = this.mode === 'local'
-        ? (this.turn === 'p1' ? '轮到蓝方出击' : '轮到橙方出击')
-        : '轮到你出击';
+      this.lastEvent =
+        this.mode === 'local'
+          ? this.turn === 'p1'
+            ? '轮到蓝方出击'
+            : '轮到橙方出击'
+          : '轮到你出击';
     }
     this.emitSnapshot(true);
   }
@@ -1124,6 +1320,28 @@ export class DeskFlickEngine {
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTs) / 1000));
     this.lastTs = now;
 
+    if (this.customizing && this.previewPenMesh) {
+      // Gentle turntable showcase for custom pen builder
+      this.previewPenMesh.rotation.y += dt * 0.55;
+      this.previewPenMesh.position.y = 0.85 + Math.sin(now * 0.0022) * 0.05;
+      if (this.cameraTransitionActive) {
+        const lambda = this.isSoftwareGl ? 100 : 6.0;
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.cameraGoalPos.x, lambda, dt);
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, this.cameraGoalPos.y, lambda, dt);
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.cameraGoalPos.z, lambda, dt);
+        this.controls.target.x = THREE.MathUtils.damp(this.controls.target.x, this.cameraGoalTarget.x, lambda, dt);
+        this.controls.target.y = THREE.MathUtils.damp(this.controls.target.y, this.cameraGoalTarget.y, lambda, dt);
+        this.controls.target.z = THREE.MathUtils.damp(this.controls.target.z, this.cameraGoalTarget.z, lambda, dt);
+        if (this.camera.position.distanceTo(this.cameraGoalPos) < 0.04) {
+          this.cameraTransitionActive = false;
+        }
+      }
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+      this.scheduleNextFrame();
+      return;
+    }
+
     let timeScale = 1;
     if (this.simSlowMoTimer > 0) {
       this.simSlowMoTimer = Math.max(0, this.simSlowMoTimer - dt);
@@ -1158,7 +1376,7 @@ export class DeskFlickEngine {
           this.aiPlan.dir,
           this.aiPlan.power * eased,
           this.aiPlan.localX,
-          0xf97316,
+          getTeamColorHex(this.turn),
         );
         if (p >= 1) {
           const plan = this.aiPlan;
@@ -1210,9 +1428,10 @@ export class DeskFlickEngine {
 
     const aliveP1 = this.penEntries.filter((p) => p.phys.team === 'p1' && !p.phys.fallen).length;
     const aliveP2 = this.penEntries.filter((p) => p.phys.team === 'p2' && !p.phys.fallen).length;
+    const aliveTotal = this.penEntries.filter((p) => !p.phys.fallen).length;
 
     const focusPen = this.draggingPen || this.hoveredPen;
-    const focusSpec = focusPen ? PEN_SPECS[focusPen.phys.type] : null;
+    const focusSpec = focusPen ? focusPen.phys.spec : null;
 
     this.onSnapshot({
       phase: this.phase,
@@ -1225,7 +1444,12 @@ export class DeskFlickEngine {
       scoreP2: this.scoreP2,
       aliveP1,
       aliveP2,
+      aliveTotal,
+      playerRank: this.playerRank,
       selectedPenType: this.selectedPenType,
+      aiPenChoice: this.aiPenChoice,
+      customPen: { ...this.customPen },
+      customizing: this.customizing,
       cameraPreset: this.cameraPreset,
       muted: this.audio.isMuted(),
       roundWinner: this.roundWinner,

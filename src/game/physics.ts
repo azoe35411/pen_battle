@@ -6,15 +6,14 @@ import {
   DESK_THICKNESS,
   DESK_WIDTH,
   FLOOR_Y,
-  PEN_SPECS,
-  PenType,
+  PenSpec,
   Team,
 } from './types';
 
 export interface PhysicsPen {
   id: string;
   team: Team;
-  type: PenType;
+  spec: PenSpec;
   body: CANNON.Body;
   fallen: boolean;
   fallAnnounced: boolean;
@@ -28,12 +27,6 @@ export interface ContactEventPayload {
   z: number;
 }
 
-/**
- * Pure rigid-body physics world powered by cannon-es (zero obstacles).
- * Features authentic compound rubber grip ring / elastomer sleeve physics:
- * each pen's rubber bands are modeled as separate high-friction, low-bounce
- * collision shapes that physically bite, brake, and slow spin on contact!
- */
 export class DeskPhysicsWorld {
   public readonly world: CANNON.World;
   public readonly deskBody: CANNON.Body;
@@ -67,7 +60,6 @@ export class DeskPhysicsWorld {
     (this.world.solver as CANNON.GSSolver).iterations = 14;
     (this.world.solver as CANNON.GSSolver).tolerance = 0.0005;
 
-    // Default metal-on-metal and rubber-on-rubber contact tuning
     this.deskMetalContact = new CANNON.ContactMaterial(this.matPenMetal, this.matDesk, {
       friction: 0.28,
       restitution: 0.24,
@@ -75,7 +67,7 @@ export class DeskPhysicsWorld {
       contactEquationRelaxation: 3,
     });
     this.deskRubberContact = new CANNON.ContactMaterial(this.matPenRubber, this.matDesk, {
-      friction: 1.05, // High rubber grip friction against the desk!
+      friction: 1.05,
       restitution: 0.14,
       contactEquationStiffness: 1.0e7,
       contactEquationRelaxation: 3.5,
@@ -94,7 +86,7 @@ export class DeskPhysicsWorld {
     this.world.addContactMaterial(
       new CANNON.ContactMaterial(this.matPenRubber, this.matPenMetal, {
         friction: 0.85,
-        restitution: 0.28, // Rubber bumper softens direct pen-on-pen rebound
+        restitution: 0.28,
         contactEquationStiffness: 1.5e7,
         contactEquationRelaxation: 3,
       }),
@@ -118,7 +110,6 @@ export class DeskPhysicsWorld {
       }),
     );
 
-    // Obstacle-free arena tabletop with top strictly at y = 0
     this.deskBody = new CANNON.Body({
       mass: 0,
       material: this.matDesk,
@@ -129,7 +120,6 @@ export class DeskPhysicsWorld {
     });
     this.world.addBody(this.deskBody);
 
-    // Floor below desk for realistic fall clatter
     this.floorBody = new CANNON.Body({
       mass: 0,
       material: this.matFloor,
@@ -161,13 +151,11 @@ export class DeskPhysicsWorld {
   public addPen(
     id: string,
     team: Team,
-    type: PenType,
+    spec: PenSpec,
     x: number,
     z: number,
     rotY: number,
   ): PhysicsPen {
-    const spec = PEN_SPECS[type];
-
     const body = new CANNON.Body({
       mass: spec.mass,
       material: this.matPenMetal,
@@ -193,9 +181,8 @@ export class DeskPhysicsWorld {
     );
     body.addShape(barrelShape, new CANNON.Vec3(0, 0, 0), cylQuat);
 
-    // Physical high-friction rubber grip rings / sleeve shapes mounted directly on the barrel!
-    if (type === 'stylus') {
-      // Wide full-length silicone grip sleeve (dramatic braking & pivot grip!)
+    // Physical high-friction rubber grip rings / full silicone sleeve shapes
+    if (spec.rubberFullSleeve) {
       const sleeve = new CANNON.Cylinder(
         spec.radius * 1.11,
         spec.radius * 1.11,
@@ -203,37 +190,25 @@ export class DeskPhysicsWorld {
         10,
       );
       sleeve.material = this.matPenRubber;
-      body.addShape(sleeve, new CANNON.Vec3(spec.length * 0.05, 0, 0), cylQuat);
-    } else if (type === 'marker') {
-      // Twin wide rubber bumper bands
-      for (const bx of [-spec.length * 0.18, spec.length * 0.18]) {
-        const band = new CANNON.Cylinder(spec.radius * 1.12, spec.radius * 1.12, 0.26, 10);
-        band.material = this.matPenRubber;
-        body.addShape(band, new CANNON.Vec3(bx, 0, 0), cylQuat);
-      }
-    } else {
-      // Precision O-ring rubber damper bands positioned along the pen grip section
-      const offsets =
-        type === 'fountain'
-          ? [-0.16, 0.01]
-          : type === 'pencil'
-            ? [0.21, 0.28, 0.35]
-            : type === 'fineliner'
-              ? [0.06, 0.16, 0.26]
-              : [0.23, 0.32];
-      for (const ox of offsets) {
+      body.addShape(sleeve, new CANNON.Vec3(spec.length * 0.04, 0, 0), cylQuat);
+    } else if (spec.rubberRingCount > 0) {
+      const count = Math.min(6, spec.rubberRingCount);
+      const span = Math.min(spec.length * 0.48, count * 0.16);
+      const startX = count === 2 ? spec.length * 0.18 : -span * 0.2 + spec.length * 0.06;
+      for (let i = 0; i < count; i++) {
+        const t = count === 1 ? 0.5 : i / (count - 1);
+        const rx = startX + (t - 0.5) * span;
         const ring = new CANNON.Cylinder(
-          spec.radius * 1.06,
-          spec.radius * 1.06,
+          spec.radius * 1.08,
+          spec.radius * 1.08,
           0.08,
           8,
         );
         ring.material = this.matPenRubber;
-        body.addShape(ring, new CANNON.Vec3(spec.length * ox, 0, 0), cylQuat);
+        body.addShape(ring, new CANNON.Vec3(rx, 0, 0), cylQuat);
       }
     }
 
-    // Physical pocket clip keel stops endless rolling on cylindrical pens
     if (spec.hasClip) {
       const clipShape = new CANNON.Box(
         new CANNON.Vec3(spec.length * 0.15, 0.036, spec.radius * 0.32),
@@ -241,7 +216,7 @@ export class DeskPhysicsWorld {
       clipShape.material = this.matPenMetal;
       body.addShape(
         clipShape,
-        new CANNON.Vec3(-spec.length * 0.25, spec.radius + 0.022, 0),
+        new CANNON.Vec3(-spec.length * 0.24, spec.radius + 0.022, 0),
       );
     }
 
@@ -261,7 +236,7 @@ export class DeskPhysicsWorld {
         kind = 'pen_pen';
       } else if (otherId === this.floorBody.id) {
         kind = 'pen_floor';
-      } else if (spec.rubberBrakeFactor >= 0.55 && impactVel < 5.5) {
+      } else if (spec.rubberBrakeFactor >= 0.5 && impactVel < 5.5) {
         kind = 'pen_rubber';
       }
 
@@ -275,7 +250,7 @@ export class DeskPhysicsWorld {
     const pen: PhysicsPen = {
       id,
       team,
-      type,
+      spec,
       body,
       fallen: false,
       fallAnnounced: false,
@@ -290,7 +265,7 @@ export class DeskPhysicsWorld {
     powerNorm: number,
     localXOffset: number,
   ): void {
-    const spec = PEN_SPECS[pen.type];
+    const spec = pen.spec;
     const clampedPower = Math.min(1, Math.max(0.08, powerNorm));
     const clampedLocalX = Math.max(-spec.length * 0.44, Math.min(spec.length * 0.44, localXOffset));
 
@@ -334,35 +309,29 @@ export class DeskPhysicsWorld {
     }
   }
 
-  /**
-   * Simulates progressive rubber O-ring / silicone sleeve surface drag & spin braking
-   * when pens are sliding or spinning in contact with the desk.
-   */
   private applyRubberGripDeceleration(): void {
     const arenaFactor =
       this.arenaId === 'glide' ? 0.42 : this.arenaId === 'grip' ? 1.55 : 1.0;
 
     for (const p of this.pens) {
       if (p.fallen || p.body.sleepState === CANNON.Body.SLEEPING) continue;
-      if (p.body.position.y < 0.32 && p.body.position.y > -0.1) {
-        const spec = PEN_SPECS[p.type];
+      if (p.body.position.y < 0.34 && p.body.position.y > -0.1) {
+        const spec = p.spec;
         const speed = p.body.velocity.length();
         const angSpeed = p.body.angularVelocity.length();
 
-        // Rubber rings bite harder during mid-to-low speed sliding and rolling
         const brake = spec.rubberBrakeFactor * arenaFactor;
-        const linDrag = 1 - Math.min(0.018, 0.0045 + brake * 0.01);
-        const angDrag = 1 - Math.min(0.025, 0.006 + brake * 0.015);
+        const linDrag = 1 - Math.min(0.02, 0.004 + brake * 0.011);
+        const angDrag = 1 - Math.min(0.028, 0.005 + brake * 0.016);
 
-        if (speed < 5.5) {
+        if (speed < 5.6) {
           p.body.velocity.x *= linDrag;
           p.body.velocity.z *= linDrag;
         }
-        if (angSpeed < 6.5) {
+        if (angSpeed < 6.8) {
           p.body.angularVelocity.scale(angDrag, p.body.angularVelocity);
         }
 
-        // Clean crisp stop when rubber grip locks the pen
         if (speed < 0.14 && angSpeed < 0.22) {
           p.body.velocity.set(0, 0, 0);
           p.body.angularVelocity.set(0, 0, 0);
