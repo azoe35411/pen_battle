@@ -2,6 +2,7 @@ import * as CANNON from 'cannon-es';
 import {
   ARENAS,
   ArenaId,
+  computeRubberRingPositions,
   DESK_DEPTH,
   DESK_THICKNESS,
   DESK_WIDTH,
@@ -167,7 +168,8 @@ export class DeskPhysicsWorld {
       sleepTimeLimit: 0.42,
     });
 
-    const barrelSegments = spec.hexagonal ? 6 : 10;
+    const barrelSegments =
+      spec.crossSection === 'hex' ? 6 : spec.crossSection === 'oct' ? 8 : 10;
     const barrelShape = new CANNON.Cylinder(
       spec.radius,
       spec.radius * 0.96,
@@ -181,32 +183,49 @@ export class DeskPhysicsWorld {
     );
     body.addShape(barrelShape, new CANNON.Vec3(0, 0, 0), cylQuat);
 
-    // Physical high-friction rubber grip rings / full silicone sleeve shapes
+    // Physical high-friction rubber sleeve & positioned O-rings
     if (spec.rubberFullSleeve) {
+      const sleeveX =
+        spec.rubberPosition === 'front'
+          ? spec.length * 0.16
+          : spec.rubberPosition === 'rear'
+            ? -spec.length * 0.16
+            : 0;
       const sleeve = new CANNON.Cylinder(
         spec.radius * 1.11,
         spec.radius * 1.11,
-        spec.length * 0.44,
+        spec.length * 0.42,
         10,
       );
       sleeve.material = this.matPenRubber;
-      body.addShape(sleeve, new CANNON.Vec3(spec.length * 0.04, 0, 0), cylQuat);
-    } else if (spec.rubberRingCount > 0) {
-      const count = Math.min(6, spec.rubberRingCount);
-      const span = Math.min(spec.length * 0.48, count * 0.16);
-      const startX = count === 2 ? spec.length * 0.18 : -span * 0.2 + spec.length * 0.06;
-      for (let i = 0; i < count; i++) {
-        const t = count === 1 ? 0.5 : i / (count - 1);
-        const rx = startX + (t - 0.5) * span;
-        const ring = new CANNON.Cylinder(
-          spec.radius * 1.08,
-          spec.radius * 1.08,
-          0.08,
-          8,
-        );
-        ring.material = this.matPenRubber;
-        body.addShape(ring, new CANNON.Vec3(rx, 0, 0), cylQuat);
-      }
+      body.addShape(sleeve, new CANNON.Vec3(sleeveX, 0, 0), cylQuat);
+    }
+
+    const ringXs = computeRubberRingPositions(
+      spec.rubberRingCount,
+      spec.length,
+      spec.rubberPosition,
+    );
+    for (const rx of ringXs) {
+      const ring = new CANNON.Cylinder(
+        spec.radius * 1.09,
+        spec.radius * 1.09,
+        0.08,
+        8,
+      );
+      ring.material = this.matPenRubber;
+      body.addShape(ring, new CANNON.Vec3(rx, 0, 0), cylQuat);
+    }
+
+    // Tail cap mod shape
+    if (spec.tailCap === 'rubber_bumper') {
+      const bumper = new CANNON.Sphere(spec.radius * 1.14);
+      bumper.material = this.matPenRubber;
+      body.addShape(bumper, new CANNON.Vec3(-spec.length * 0.49, 0, 0));
+    } else if (spec.tailCap === 'heavy_brass') {
+      const cap = new CANNON.Cylinder(spec.radius * 1.12, spec.radius * 1.15, 0.2, 8);
+      cap.material = this.matPenMetal;
+      body.addShape(cap, new CANNON.Vec3(-spec.length * 0.48, 0, 0), cylQuat);
     }
 
     if (spec.hasClip) {
@@ -228,6 +247,13 @@ export class DeskPhysicsWorld {
       const impactVel = Math.abs(e.contact.getImpactVelocityAlongNormal());
       if (impactVel < 0.72) return;
 
+      // Apply individual pen restitution bounce nuance on high-energy collisions
+      if (this.penIds.has(otherId) && spec.restitution > 0.5) {
+        const bounceBoost = (spec.restitution - 0.45) * 0.32;
+        body.velocity.x *= 1 + bounceBoost;
+        body.velocity.z *= 1 + bounceBoost;
+      }
+
       const intensity = Math.min(1, impactVel / 13.5);
       let kind: ContactEventPayload['kind'] = 'pen_desk';
 
@@ -236,7 +262,7 @@ export class DeskPhysicsWorld {
         kind = 'pen_pen';
       } else if (otherId === this.floorBody.id) {
         kind = 'pen_floor';
-      } else if (spec.rubberBrakeFactor >= 0.5 && impactVel < 5.5) {
+      } else if (spec.rubberBrakeFactor >= 0.48 && impactVel < 5.5) {
         kind = 'pen_rubber';
       }
 
@@ -267,7 +293,9 @@ export class DeskPhysicsWorld {
   ): void {
     const spec = pen.spec;
     const clampedPower = Math.min(1, Math.max(0.08, powerNorm));
-    const clampedLocalX = Math.max(-spec.length * 0.44, Math.min(spec.length * 0.44, localXOffset));
+    // Real counterweight balance shift alters effective torque arm!
+    const effectiveOffset = localXOffset - spec.balanceBias * spec.length * 0.46;
+    const clampedLocalX = Math.max(-spec.length * 0.48, Math.min(spec.length * 0.48, effectiveOffset));
 
     pen.body.wakeUp();
     for (const p of this.pens) {
@@ -315,20 +343,21 @@ export class DeskPhysicsWorld {
 
     for (const p of this.pens) {
       if (p.fallen || p.body.sleepState === CANNON.Body.SLEEPING) continue;
-      if (p.body.position.y < 0.34 && p.body.position.y > -0.1) {
+      if (p.body.position.y < 0.36 && p.body.position.y > -0.1) {
         const spec = p.spec;
         const speed = p.body.velocity.length();
         const angSpeed = p.body.angularVelocity.length();
 
-        const brake = spec.rubberBrakeFactor * arenaFactor;
-        const linDrag = 1 - Math.min(0.02, 0.004 + brake * 0.011);
-        const angDrag = 1 - Math.min(0.028, 0.005 + brake * 0.016);
+        const frictionScale = Math.max(0.3, Math.min(2.0, spec.rubberFriction));
+        const brake = spec.rubberBrakeFactor * (0.65 + frictionScale * 0.35) * arenaFactor;
+        const linDrag = 1 - Math.min(0.024, 0.003 + brake * 0.012);
+        const angDrag = 1 - Math.min(0.032, 0.004 + brake * 0.018);
 
-        if (speed < 5.6) {
+        if (speed < 5.8) {
           p.body.velocity.x *= linDrag;
           p.body.velocity.z *= linDrag;
         }
-        if (angSpeed < 6.8) {
+        if (angSpeed < 7.0) {
           p.body.angularVelocity.scale(angDrag, p.body.angularVelocity);
         }
 

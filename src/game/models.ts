@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  computeRubberRingPositions,
   DESK_DEPTH,
   DESK_THICKNESS,
   DESK_WIDTH,
@@ -7,6 +8,7 @@ import {
   getTeamColorHex,
   PenSpec,
   Team,
+  TRIM_FINISH_OPTIONS,
 } from './types';
 import { TechTextureBundle } from './textures';
 
@@ -47,44 +49,92 @@ function addRubberRing(
   group.add(ring);
 }
 
-/**
- * Adds custom or preset rubber grip O-rings / full elastomer grip sleeve visually
- * matched to the exact compound friction collision shapes in physics.ts.
- */
-function addCustomRubberOverlay(
+function createBodyMaterial(
+  spec: PenSpec,
+  colorHex: number,
+  textures: TechTextureBundle,
+): THREE.MeshPhysicalMaterial {
+  const segFlat = spec.crossSection !== 'round';
+  if (spec.bodyFinish === 'carbon') {
+    return new THREE.MeshPhysicalMaterial({
+      map: textures.carbonMap,
+      color: new THREE.Color(colorHex).lerp(new THREE.Color(0xffffff), 0.42),
+      roughness: 0.34,
+      metalness: 0.38,
+      clearcoat: 0.62,
+      flatShading: segFlat,
+    });
+  }
+  if (spec.bodyFinish === 'matte') {
+    return new THREE.MeshPhysicalMaterial({
+      color: colorHex,
+      roughness: 0.78,
+      metalness: 0.12,
+      clearcoat: 0.04,
+      flatShading: segFlat,
+    });
+  }
+  if (spec.bodyFinish === 'chrome') {
+    return new THREE.MeshPhysicalMaterial({
+      color: colorHex,
+      roughness: 0.1,
+      metalness: 0.96,
+      clearcoat: 0.9,
+      clearcoatRoughness: 0.06,
+      flatShading: segFlat,
+    });
+  }
+  if (spec.bodyFinish === 'ceramic') {
+    return new THREE.MeshPhysicalMaterial({
+      color: colorHex,
+      roughness: 0.14,
+      metalness: 0.08,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.05,
+      flatShading: segFlat,
+    });
+  }
+  // anodized default
+  return new THREE.MeshPhysicalMaterial({
+    color: colorHex,
+    roughness: 0.24,
+    metalness: 0.76,
+    clearcoat: 0.72,
+    clearcoatRoughness: 0.14,
+    flatShading: segFlat,
+  });
+}
+
+function addRubberOverlay(
   group: THREE.Group,
   spec: PenSpec,
   rubberMat: THREE.Material,
-  rubberTrimRingMat: THREE.Material,
+  rubberTrimMat: THREE.Material,
 ): void {
   const r = spec.radius;
   const len = spec.length;
   if (spec.rubberFullSleeve) {
+    const sleeveX =
+      spec.rubberPosition === 'front'
+        ? len * 0.16
+        : spec.rubberPosition === 'rear'
+          ? -len * 0.16
+          : 0;
     const sleeve = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.09, r * 1.09, len * 0.44, 24),
+      new THREE.CylinderGeometry(r * 1.09, r * 1.09, len * 0.42, 24),
       rubberMat,
     );
     sleeve.rotation.z = -Math.PI / 2;
-    sleeve.position.x = len * 0.04;
+    sleeve.position.x = sleeveX;
     group.add(sleeve);
-    for (let i = 0; i < 4; i++) {
-      addRubberRing(group, len * (-0.12 + i * 0.105), r * 1.13, 0.028, rubberTrimRingMat);
-    }
-  } else if (spec.rubberRingCount > 0) {
-    const count = spec.rubberRingCount;
-    const span = Math.min(len * 0.48, count * 0.16);
-    const startX = count === 2 ? len * 0.18 : -span * 0.2 + len * 0.06;
-    for (let i = 0; i < count; i++) {
-      const t = count === 1 ? 0.5 : i / (count - 1);
-      const x = startX + (t - 0.5) * span;
-      addRubberRing(group, x, r * 1.08, 0.026, rubberTrimRingMat);
-    }
+  }
+
+  const ringXs = computeRubberRingPositions(spec.rubberRingCount, len, spec.rubberPosition);
+  for (const x of ringXs) {
+    addRubberRing(group, x, r * 1.095, 0.026, rubberTrimMat);
   }
 }
 
-/**
- * Creates a detailed composite 3D tech pen from a resolved PenSpec (supports all 6 presets + custom pens!).
- */
 export function buildPenMesh(
   spec: PenSpec,
   team: Team,
@@ -108,31 +158,36 @@ export function buildPenMesh(
         ? spec.accentColorP2
         : getTeamColorHex(team);
 
+  const trimDef =
+    TRIM_FINISH_OPTIONS.find((t) => t.id === spec.trimFinish) || TRIM_FINISH_OPTIONS[0];
   const r = spec.radius;
   const len = spec.length;
   const base = spec.visualBase;
+  const barrelSegs = spec.crossSection === 'hex' ? 6 : spec.crossSection === 'oct' ? 8 : 24;
 
-  const metalAccentMat = new THREE.MeshStandardMaterial({
-    color: 0xc8d2de,
+  const bodyMat = createBodyMaterial(spec, bodyColor, textures);
+  const metalAccentMat = new THREE.MeshPhysicalMaterial({
+    color: trimDef.color,
     roughness: 0.2,
     metalness: 0.94,
+    clearcoat: 0.25,
   });
   const glowBandMat = new THREE.MeshStandardMaterial({
     color: accentHex,
     emissive: accentHex,
-    emissiveIntensity: 0.92,
-    roughness: 0.26,
-    metalness: 0.22,
+    emissiveIntensity: spec.glowIntensity,
+    roughness: 0.24,
+    metalness: 0.2,
   });
   const rubberMat = new THREE.MeshStandardMaterial({
     color: spec.rubberColor,
     bumpMap: textures.rubberBumpMap,
-    bumpScale: 0.018,
+    bumpScale: 0.02,
     roughness: 0.95,
     metalness: 0.0,
   });
-  const rubberTrimRingMat = new THREE.MeshStandardMaterial({
-    color: 0x2c3442,
+  const rubberRingMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(spec.rubberColor).lerp(new THREE.Color(0x94a3b8), 0.16),
     roughness: 0.92,
     metalness: 0.02,
   });
@@ -143,23 +198,16 @@ export function buildPenMesh(
   });
 
   if (base === 'ballpoint') {
-    const barrelMat = new THREE.MeshPhysicalMaterial({
-      color: bodyColor,
-      roughness: 0.22,
-      metalness: 0.72,
-      clearcoat: 0.85,
-      clearcoatRoughness: 0.14,
-    });
     const upper = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 0.98, r * 1.0, len * 0.54, 24),
-      barrelMat,
+      new THREE.CylinderGeometry(r * 0.98, r * 1.0, len * 0.54, barrelSegs),
+      bodyMat,
     );
     upper.rotation.z = -Math.PI / 2;
     upper.position.x = -len * 0.13;
     group.add(upper);
 
     const statusBand = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.03, r * 1.03, 0.055, 24),
+      new THREE.CylinderGeometry(r * 1.03, r * 1.03, 0.055, barrelSegs),
       glowBandMat,
     );
     statusBand.rotation.z = -Math.PI / 2;
@@ -167,7 +215,7 @@ export function buildPenMesh(
     group.add(statusBand);
 
     const grip = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 0.94, r * 0.99, len * 0.22, 20),
+      new THREE.CylinderGeometry(r * 0.94, r * 0.99, len * 0.22, barrelSegs),
       metalAccentMat,
     );
     grip.rotation.z = -Math.PI / 2;
@@ -191,7 +239,7 @@ export function buildPenMesh(
     group.add(tip);
 
     const tailRing = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 0.92, r * 1.02, 0.14, 20),
+      new THREE.CylinderGeometry(r * 0.92, r * 1.02, 0.14, barrelSegs),
       metalAccentMat,
     );
     tailRing.rotation.z = -Math.PI / 2;
@@ -206,35 +254,32 @@ export function buildPenMesh(
     plunger.position.x = -len * 0.53;
     group.add(plunger);
   } else if (base === 'fountain') {
-    const lacquerMat = new THREE.MeshPhysicalMaterial({
-      color: bodyColor,
-      roughness: 0.18,
-      metalness: 0.65,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.08,
-    });
-    const trimMetal = new THREE.MeshPhysicalMaterial({
-      color: team === 'p2' && !isCustom ? 0xdcb886 : 0xd2dce6,
-      roughness: 0.2,
-      metalness: 0.96,
-      clearcoat: 0.35,
-    });
-    const pts = [
-      new THREE.Vector2(0.0, -len * 0.5),
-      new THREE.Vector2(r * 0.68, -len * 0.46),
-      new THREE.Vector2(r * 0.96, -len * 0.34),
-      new THREE.Vector2(r * 1.05, -len * 0.05),
-      new THREE.Vector2(r * 1.05, len * 0.12),
-      new THREE.Vector2(r * 0.95, len * 0.15),
-      new THREE.Vector2(0.0, len * 0.15),
-    ];
-    const body = new THREE.Mesh(new THREE.LatheGeometry(pts, 28), lacquerMat);
-    body.rotation.z = -Math.PI / 2;
-    group.add(body);
+    if (spec.crossSection === 'round') {
+      const pts = [
+        new THREE.Vector2(0.0, -len * 0.5),
+        new THREE.Vector2(r * 0.68, -len * 0.46),
+        new THREE.Vector2(r * 0.96, -len * 0.34),
+        new THREE.Vector2(r * 1.05, -len * 0.05),
+        new THREE.Vector2(r * 1.05, len * 0.12),
+        new THREE.Vector2(r * 0.95, len * 0.15),
+        new THREE.Vector2(0.0, len * 0.15),
+      ];
+      const body = new THREE.Mesh(new THREE.LatheGeometry(pts, 28), bodyMat);
+      body.rotation.z = -Math.PI / 2;
+      group.add(body);
+    } else {
+      const body = new THREE.Mesh(
+        new THREE.CylinderGeometry(r * 1.03, r * 0.98, len * 0.62, barrelSegs),
+        bodyMat,
+      );
+      body.rotation.z = -Math.PI / 2;
+      body.position.x = -len * 0.16;
+      group.add(body);
+    }
 
     for (const bx of [-len * 0.37, len * 0.12]) {
       const band = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 1.075, r * 1.075, 0.048, 24),
+        new THREE.CylinderGeometry(r * 1.075, r * 1.075, 0.048, barrelSegs),
         glowBandMat,
       );
       band.rotation.z = -Math.PI / 2;
@@ -242,7 +287,7 @@ export function buildPenMesh(
       group.add(band);
     }
 
-    const finial = new THREE.Mesh(new THREE.SphereGeometry(r * 0.58, 16, 12), trimMetal);
+    const finial = new THREE.Mesh(new THREE.SphereGeometry(r * 0.58, 16, 12), metalAccentMat);
     finial.scale.set(0.55, 1, 1);
     finial.position.x = -len * 0.5;
     group.add(finial);
@@ -273,30 +318,22 @@ export function buildPenMesh(
         bevelThickness: 0.008,
         bevelSegments: 2,
       }),
-      trimMetal,
+      metalAccentMat,
     );
     nib.rotation.x = Math.PI / 2;
     nib.position.set(len * 0.34, 0.018, 0);
     group.add(nib);
   } else if (base === 'pencil') {
-    const carbonMat = new THREE.MeshPhysicalMaterial({
-      map: textures.carbonMap,
-      color: isCustom ? new THREE.Color(bodyColor).lerp(new THREE.Color(0xffffff), 0.38) : 0xdbeafe,
-      roughness: 0.36,
-      metalness: 0.38,
-      clearcoat: 0.6,
-      flatShading: true,
-    });
     const shaft = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.08, r * 1.08, len * 0.68, 6),
-      carbonMat,
+      new THREE.CylinderGeometry(r * 1.08, r * 1.08, len * 0.68, barrelSegs),
+      bodyMat,
     );
     shaft.rotation.z = -Math.PI / 2;
     shaft.position.x = -len * 0.02;
     group.add(shaft);
 
     const grip = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.05, r * 1.05, len * 0.22, 18),
+      new THREE.CylinderGeometry(r * 1.05, r * 1.05, len * 0.22, barrelSegs),
       metalAccentMat,
     );
     grip.rotation.z = -Math.PI / 2;
@@ -304,7 +341,7 @@ export function buildPenMesh(
     group.add(grip);
 
     const ind = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.12, r * 1.12, 0.05, 6),
+      new THREE.CylinderGeometry(r * 1.12, r * 1.12, 0.05, barrelSegs),
       glowBandMat,
     );
     ind.rotation.z = -Math.PI / 2;
@@ -334,31 +371,17 @@ export function buildPenMesh(
     ferrule.rotation.z = -Math.PI / 2;
     ferrule.position.x = -len * 0.42;
     group.add(ferrule);
-
-    const eraser = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 0.96, r * 0.96, len * 0.09, 18),
-      rubberTrimRingMat,
-    );
-    eraser.rotation.z = -Math.PI / 2;
-    eraser.position.x = -len * 0.51;
-    group.add(eraser);
   } else if (base === 'stylus') {
-    const titaniumMat = new THREE.MeshPhysicalMaterial({
-      color: bodyColor,
-      roughness: 0.28,
-      metalness: 0.85,
-      clearcoat: 0.3,
-    });
     const core = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 0.94, r * 0.94, len * 0.84, 24),
-      titaniumMat,
+      new THREE.CylinderGeometry(r * 0.94, r * 0.94, len * 0.84, barrelSegs),
+      bodyMat,
     );
     core.rotation.z = -Math.PI / 2;
     group.add(core);
 
     for (const gx of [-len * 0.18, len * 0.28]) {
       const collar = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 1.06, r * 1.06, 0.04, 24),
+        new THREE.CylinderGeometry(r * 1.06, r * 1.06, 0.04, barrelSegs),
         glowBandMat,
       );
       collar.rotation.z = -Math.PI / 2;
@@ -374,13 +397,6 @@ export function buildPenMesh(
     hexRing.position.x = -len * 0.34;
     group.add(hexRing);
 
-    const dome = new THREE.Mesh(
-      new THREE.SphereGeometry(r * 0.96, 18, 12),
-      rubberTrimRingMat,
-    );
-    dome.position.x = -len * 0.45;
-    group.add(dome);
-
     const tipCone = new THREE.Mesh(
       new THREE.CylinderGeometry(0.025, r * 0.9, len * 0.16, 20),
       metalAccentMat,
@@ -389,21 +405,15 @@ export function buildPenMesh(
     tipCone.position.x = len * 0.47;
     group.add(tipCone);
   } else if (base === 'marker') {
-    const polyMat = new THREE.MeshPhysicalMaterial({
-      color: bodyColor,
-      roughness: 0.34,
-      metalness: 0.24,
-      clearcoat: 0.55,
-    });
     const barrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.0, r * 1.0, len * 0.66, 24),
-      polyMat,
+      new THREE.CylinderGeometry(r * 1.0, r * 1.0, len * 0.66, barrelSegs),
+      bodyMat,
     );
     barrel.rotation.z = -Math.PI / 2;
     group.add(barrel);
 
     const midStripe = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 1.03, r * 1.03, 0.08, 24),
+      new THREE.CylinderGeometry(r * 1.03, r * 1.03, 0.08, barrelSegs),
       glowBandMat,
     );
     midStripe.rotation.z = -Math.PI / 2;
@@ -434,7 +444,6 @@ export function buildPenMesh(
     group.add(tipCap);
 
     if (!isCustom) {
-      // Preset marker twin wide bumper bands
       for (const bx of [-len * 0.18, len * 0.18]) {
         const band = new THREE.Mesh(
           new THREE.CylinderGeometry(r * 1.11, r * 1.11, 0.26, 24),
@@ -446,15 +455,9 @@ export function buildPenMesh(
       }
     }
   } else {
-    const alloyMat = new THREE.MeshPhysicalMaterial({
-      color: bodyColor,
-      roughness: 0.2,
-      metalness: 0.88,
-      clearcoat: 0.72,
-    });
     const barrel = new THREE.Mesh(
-      new THREE.CylinderGeometry(r * 0.98, r * 0.98, len * 0.72, 20),
-      alloyMat,
+      new THREE.CylinderGeometry(r * 0.98, r * 0.98, len * 0.72, barrelSegs),
+      bodyMat,
     );
     barrel.rotation.z = -Math.PI / 2;
     barrel.position.x = -len * 0.04;
@@ -485,17 +488,49 @@ export function buildPenMesh(
     group.add(plug);
   }
 
-  // Add visible rubber grip rings / full elastomer sleeve matching physics shapes
-  if (isCustom || base !== 'marker') {
-    addCustomRubberOverlay(group, spec, rubberMat, rubberTrimRingMat);
-  } else {
-    addRubberRing(group, -len * 0.18 - 0.11, r * 1.13, 0.026, rubberTrimRingMat);
-    addRubberRing(group, -len * 0.18 + 0.11, r * 1.13, 0.026, rubberTrimRingMat);
-    addRubberRing(group, len * 0.18 - 0.11, r * 1.13, 0.026, rubberTrimRingMat);
-    addRubberRing(group, len * 0.18 + 0.11, r * 1.13, 0.026, rubberTrimRingMat);
+  // Visible tail cap mod
+  if (spec.tailCap === 'heavy_brass') {
+    const brassCap = new THREE.Mesh(
+      new THREE.CylinderGeometry(r * 1.12, r * 1.18, 0.22, 12),
+      new THREE.MeshPhysicalMaterial({
+        color: 0xdcb464,
+        roughness: 0.2,
+        metalness: 0.96,
+      }),
+    );
+    brassCap.rotation.z = -Math.PI / 2;
+    brassCap.position.x = -len * 0.48;
+    group.add(brassCap);
+  } else if (spec.tailCap === 'rubber_bumper') {
+    const bumper = new THREE.Mesh(
+      new THREE.SphereGeometry(r * 1.16, 18, 12),
+      rubberRingMat,
+    );
+    bumper.scale.set(0.85, 1, 1);
+    bumper.position.x = -len * 0.49;
+    group.add(bumper);
   }
 
-  // Optional CNC titanium pocket clip
+  // Visible internal counterweight balance marker ring when balanceBias is non-zero
+  if (isCustom && Math.abs(spec.balanceBias) > 0.04) {
+    const balRing = new THREE.Mesh(
+      new THREE.CylinderGeometry(r * 1.07, r * 1.07, 0.075, barrelSegs),
+      new THREE.MeshStandardMaterial({
+        color: 0xeab308,
+        emissive: 0xeab308,
+        emissiveIntensity: 0.35,
+        roughness: 0.24,
+        metalness: 0.92,
+      }),
+    );
+    balRing.rotation.z = -Math.PI / 2;
+    balRing.position.x = spec.balanceBias * len * 0.72;
+    group.add(balRing);
+  }
+
+  // Rubber grip rings / full sleeve synced to physics
+  addRubberOverlay(group, spec, rubberMat, rubberRingMat);
+
   if (spec.hasClip) {
     const clip = new THREE.Mesh(
       makeClipGeometry(len * 0.33, r * 0.46, 0.03),

@@ -16,7 +16,7 @@ import {
   BASE_PEN_ORDER,
   CameraPreset,
   CustomPenConfig,
-  DEFAULT_CUSTOM_PEN,
+  DEFAULT_CUSTOM_SLOTS,
   DESK_DEPTH,
   DESK_WIDTH,
   Difficulty,
@@ -24,6 +24,7 @@ import {
   GameMode,
   GamePhase,
   GameSnapshot,
+  generateRandomCustomPen,
   getTeamColorHex,
   getTeamLabel,
   PenType,
@@ -47,7 +48,7 @@ interface SparkParticle {
   scale: number;
 }
 
-const STORAGE_KEY = 'desk_flick_tech_v3';
+const STORAGE_KEY = 'desk_flick_tech_v4';
 
 const _vec3A = new THREE.Vector3();
 const _vec3B = new THREE.Vector3();
@@ -100,7 +101,8 @@ function loadPrefs(): Partial<{
   difficulty: Difficulty;
   selectedPenType: PenType;
   aiPenChoice: AiPenChoice;
-  customPen: CustomPenConfig;
+  customSlots: CustomPenConfig[];
+  activeSlotIndex: number;
   muted: boolean;
   winStreak: number;
   totalWins: number;
@@ -152,7 +154,9 @@ export class DeskFlickEngine {
   private difficulty: Difficulty = 'normal';
   private selectedPenType: PenType = 'stylus';
   private aiPenChoice: AiPenChoice = 'random';
-  private customPen: CustomPenConfig = { ...DEFAULT_CUSTOM_PEN };
+  private customSlots: CustomPenConfig[] = DEFAULT_CUSTOM_SLOTS.map((s) => ({ ...s }));
+  private activeSlotIndex = 0;
+  private customPen: CustomPenConfig = { ...DEFAULT_CUSTOM_SLOTS[0] };
   private customizing = false;
   private cameraPreset: CameraPreset = 'angled';
   private turn: Team = 'p1';
@@ -220,9 +224,16 @@ export class DeskFlickEngine {
     if (prefs.difficulty) this.difficulty = prefs.difficulty;
     if (prefs.selectedPenType) this.selectedPenType = prefs.selectedPenType;
     if (prefs.aiPenChoice) this.aiPenChoice = prefs.aiPenChoice;
-    if (prefs.customPen) {
-      this.customPen = { ...DEFAULT_CUSTOM_PEN, ...prefs.customPen };
+    if (Array.isArray(prefs.customSlots) && prefs.customSlots.length === 3) {
+      this.customSlots = prefs.customSlots.map((slot, idx) => ({
+        ...DEFAULT_CUSTOM_SLOTS[idx],
+        ...(slot || {}),
+      }));
     }
+    if (typeof prefs.activeSlotIndex === 'number' && prefs.activeSlotIndex >= 0 && prefs.activeSlotIndex < 3) {
+      this.activeSlotIndex = Math.floor(prefs.activeSlotIndex);
+    }
+    this.customPen = { ...this.customSlots[this.activeSlotIndex] };
     if (typeof prefs.winStreak === 'number') this.winStreak = prefs.winStreak;
     if (typeof prefs.totalWins === 'number') this.totalWins = prefs.totalWins;
 
@@ -427,7 +438,8 @@ export class DeskFlickEngine {
           difficulty: this.difficulty,
           selectedPenType: this.selectedPenType,
           aiPenChoice: this.aiPenChoice,
-          customPen: this.customPen,
+          customSlots: this.customSlots,
+          activeSlotIndex: this.activeSlotIndex,
           muted: this.audio.isMuted(),
           winStreak: this.winStreak,
           totalWins: this.totalWins,
@@ -573,8 +585,8 @@ export class DeskFlickEngine {
       this.selectedPenType = 'custom';
       this.aimGroup.visible = false;
       this.buildOrRefreshPreviewPen();
-      this.cameraGoalPos.set(0.6, 2.35, 3.85);
-      this.cameraGoalTarget.set(0, 0.35, -0.35);
+      this.cameraGoalPos.set(0.55, 2.35, 4.15);
+      this.cameraGoalTarget.set(0, 0.25, 0);
       this.cameraTransitionActive = true;
     } else {
       this.clearPreviewPen();
@@ -591,6 +603,49 @@ export class DeskFlickEngine {
 
   public updateCustomPen(patch: Partial<CustomPenConfig>): void {
     this.customPen = { ...this.customPen, ...patch };
+    this.customSlots[this.activeSlotIndex] = { ...this.customPen };
+    this.selectedPenType = 'custom';
+    this.savePrefs();
+    if (this.customizing) {
+      this.buildOrRefreshPreviewPen();
+    } else if (this.phase === 'title') {
+      this.setupRoundEntities(false);
+    }
+    this.emitSnapshot(true);
+  }
+
+  public selectCustomSlot(index: number): void {
+    const idx = Math.max(0, Math.min(2, Math.floor(index)));
+    this.activeSlotIndex = idx;
+    this.customPen = { ...this.customSlots[idx] };
+    this.selectedPenType = 'custom';
+    this.savePrefs();
+    if (this.customizing) {
+      this.buildOrRefreshPreviewPen();
+    } else if (this.phase === 'title') {
+      this.setupRoundEntities(false);
+    }
+    this.emitSnapshot(true);
+  }
+
+  public randomizeCustomPen(): void {
+    const next = generateRandomCustomPen(this.customPen.name.trim() || `原型 ${this.activeSlotIndex + 1}`);
+    this.customPen = next;
+    this.customSlots[this.activeSlotIndex] = { ...next };
+    this.selectedPenType = 'custom';
+    this.savePrefs();
+    if (this.customizing) {
+      this.buildOrRefreshPreviewPen();
+    } else if (this.phase === 'title') {
+      this.setupRoundEntities(false);
+    }
+    this.emitSnapshot(true);
+  }
+
+  public resetCustomPen(): void {
+    const fallback = { ...DEFAULT_CUSTOM_SLOTS[this.activeSlotIndex] };
+    this.customPen = fallback;
+    this.customSlots[this.activeSlotIndex] = { ...fallback };
     this.selectedPenType = 'custom';
     this.savePrefs();
     if (this.customizing) {
@@ -640,8 +695,26 @@ export class DeskFlickEngine {
     this.entityGroup.visible = false;
     const spec = resolvePenSpec('custom', this.customPen);
     const mesh = buildPenMesh(spec, 'p1', this.textures);
-    mesh.position.set(0, 0.85, 0);
-    mesh.scale.setScalar(1.32);
+    // Subtle golden counterweight indicator ring positioned at the effective center of mass
+    const comX = spec.balanceBias * spec.length * 0.46;
+    const comGeo = new THREE.TorusGeometry(spec.radius + 0.085, 0.012, 8, 24);
+    const comMat = new THREE.MeshBasicMaterial({
+      color: Math.abs(spec.balanceBias) > 0.04 ? 0xfbbf24 : 0x38bdf8,
+      transparent: true,
+      opacity: 0.72,
+    });
+    const comRing = new THREE.Mesh(comGeo, comMat);
+    comRing.rotation.y = Math.PI / 2;
+    comRing.position.x = comX;
+    mesh.add(comRing);
+
+    const comDotGeo = new THREE.SphereGeometry(0.032, 10, 10);
+    const comDot = new THREE.Mesh(comDotGeo, comMat);
+    comDot.position.set(comX, -(spec.radius + 0.16), 0);
+    mesh.add(comDot);
+
+    mesh.position.set(0, 1.08, 0);
+    mesh.scale.setScalar(1.3);
     this.scene.add(mesh);
     this.previewPenMesh = mesh;
   }
@@ -1323,7 +1396,7 @@ export class DeskFlickEngine {
     if (this.customizing && this.previewPenMesh) {
       // Gentle turntable showcase for custom pen builder
       this.previewPenMesh.rotation.y += dt * 0.55;
-      this.previewPenMesh.position.y = 0.85 + Math.sin(now * 0.0022) * 0.05;
+      this.previewPenMesh.position.y = 1.08 + Math.sin(now * 0.0022) * 0.045;
       if (this.cameraTransitionActive) {
         const lambda = this.isSoftwareGl ? 100 : 6.0;
         this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.cameraGoalPos.x, lambda, dt);
@@ -1449,6 +1522,8 @@ export class DeskFlickEngine {
       selectedPenType: this.selectedPenType,
       aiPenChoice: this.aiPenChoice,
       customPen: { ...this.customPen },
+      customSlots: this.customSlots.map((s) => ({ ...s })),
+      activeSlotIndex: this.activeSlotIndex,
       customizing: this.customizing,
       cameraPreset: this.cameraPreset,
       muted: this.audio.isMuted(),
