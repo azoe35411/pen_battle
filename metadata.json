@@ -1,0 +1,6 @@
+{
+  "name": "课桌弹笔",
+  "description": "基于真实刚体物理引擎的3D桌面弹笔对战游戏，还原课桌撞笔手感、偏心旋转与道具反弹。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
